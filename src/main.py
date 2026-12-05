@@ -1,47 +1,58 @@
-import re
+"""Парсер учебного конфигурационного языка и генератор TOML."""
+
 import sys
 
-import pyparsing as p
+import pyparsing as pp
 
 
-TOML_MIN = -(2 ** 63)
-TOML_MAX = 2 ** 63 - 1
+TOML_INTEGER_BITS = 64
+TOML_MIN = -(2 ** (TOML_INTEGER_BITS - 1))
+TOML_MAX = 2 ** (TOML_INTEGER_BITS - 1) - 1
+CONTROL_CHAR_MAX = 0x1F
+DELETE_CHAR_CODE = 0x7F
 
 
 def make_parser():
-    name = p.Regex(r"[a-zA-Z]+(?![a-zA-Z0-9_])").set_name("имя")
-    number = p.Regex(r"0[oO][0-7]+(?![0-9A-Za-z_])").set_name("восьмеричное число")
+    """Создаёт грамматику входного конфигурационного языка."""
+    name = pp.Regex(r"[a-zA-Z]+(?![a-zA-Z0-9_])").set_name("имя")
+    number = pp.Regex(
+        r"0[oO][0-7]+(?![0-9A-Za-z_])"
+    ).set_name("восьмеричное число")
     number.set_parse_action(lambda tokens: int(tokens[0][2:], 8))
-    string = p.QuotedString("'", multiline=False, unquote_results=True).set_name("строка")
-    value = p.Forward().set_name("значение")
-
-    entry = p.Group(name + p.Suppress("=") + value)
+    string = pp.QuotedString(
+        "'", multiline=False, unquote_results=True
+    ).set_name("строка")
+    value = pp.Forward().set_name("значение")
+    entry = pp.Group(name + pp.Suppress("=") + value)
     dictionary = (
-        p.Keyword("dict").suppress() - p.Suppress("(") -
-        p.Optional(p.DelimitedList(entry, allow_trailing_delim=True)) -
-        p.Suppress(")")
+        pp.Keyword("dict").suppress() - pp.Suppress("(") -
+        pp.Optional(pp.DelimitedList(entry, allow_trailing_delim=True)) -
+        pp.Suppress(")")
     ).set_parse_action(
-        lambda tokens: [("dict", [(item[0], item[1]) for item in tokens])]
+        lambda tokens: [
+            ("dict", [(item[0], item[1]) for item in tokens])
+        ]
     )
-
     reference = (
-        p.Suppress("[") - name - p.Suppress("]")
+        pp.Suppress("[") - name - pp.Suppress("]")
     ).set_parse_action(lambda tokens: [("ref", tokens[0])])
 
     value <<= number | string | reference | dictionary
-
     definition = (
-        p.Suppress("(") - p.Keyword("define").suppress() -
-        name - value - p.Suppress(")")
-    ).set_parse_action(lambda tokens: [("define", tokens[0], tokens[1])])
+        pp.Suppress("(") - pp.Keyword("define").suppress() -
+        name - value - pp.Suppress(")")
+    ).set_parse_action(
+        lambda tokens: [("define", tokens[0], tokens[1])]
+    )
 
-    program = p.ZeroOrMore(definition) - dictionary - p.StringEnd()
-    program.ignore(p.Regex(r"--[^\r\n]*"))
-    program.ignore(p.Regex(r"\{\{!(?s:.*?)\}\}"))
+    program = pp.ZeroOrMore(definition) - dictionary - pp.StringEnd()
+    program.ignore(pp.Regex(r"--[^\r\n]*"))
+    program.ignore(pp.Regex(r"\{\{!(?s:.*?)\}\}"))
     return program
 
 
 def evaluate(value, constants):
+    """Вычисляет значение, раскрывая ссылки на ранее объявленные константы."""
     if not isinstance(value, tuple):
         return value
 
@@ -60,7 +71,7 @@ def evaluate(value, constants):
 
 
 def toml_string(value):
-    escaped = []
+    """Экранирует строку для записи в базовом синтаксисе TOML."""
     replacements = {
         "\\": "\\\\",
         '"': '\\"',
@@ -70,10 +81,11 @@ def toml_string(value):
         "\f": "\\f",
         "\r": "\\r",
     }
+    escaped = []
     for char in value:
         if char in replacements:
             escaped.append(replacements[char])
-        elif ord(char) < 0x20 or ord(char) == 0x7f:
+        elif ord(char) <= CONTROL_CHAR_MAX or ord(char) == DELETE_CHAR_CODE:
             escaped.append(f"\\u{ord(char):04X}")
         else:
             escaped.append(char)
@@ -81,6 +93,7 @@ def toml_string(value):
 
 
 def toml_value(value):
+    """Преобразует поддерживаемое значение в TOML-литерал."""
     if isinstance(value, str):
         return toml_string(value)
     if isinstance(value, int):
@@ -90,26 +103,29 @@ def toml_value(value):
     raise ValueError(f"Неподдерживаемое значение: {value!r}")
 
 
+def write_table(table, path, lines):
+    """Добавляет значения таблицы и рекурсивно записывает вложенные таблицы."""
+    if path:
+        if lines:
+            lines.append("")
+        lines.append(f"[{'.'.join(path)}]")
+    for key, value in table.items():
+        if not isinstance(value, dict):
+            lines.append(f"{key} = {toml_value(value)}")
+    for key, value in table.items():
+        if isinstance(value, dict):
+            write_table(value, path + [key], lines)
+
+
 def to_toml(configuration):
+    """Сериализует словарь конфигурации в TOML."""
     lines = []
-
-    def write_table(table, path):
-        if path:
-            if lines:
-                lines.append("")
-            lines.append(f"[{'.'.join(path)}]")
-        for key, value in table.items():
-            if not isinstance(value, dict):
-                lines.append(f"{key} = {toml_value(value)}")
-        for key, value in table.items():
-            if isinstance(value, dict):
-                write_table(value, path + [key])
-
-    write_table(configuration, [])
+    write_table(configuration, [], lines)
     return "\n".join(lines) + ("\n" if lines else "")
 
 
 def translate(source):
+    """Разбирает исходный текст и возвращает TOML-представление."""
     statements = make_parser().parse_string(source, parse_all=True)
     constants = {}
     configuration = None
@@ -129,10 +145,11 @@ def translate(source):
 
 
 def main():
+    """Читает конфигурацию из stdin и печатает TOML в stdout."""
     try:
         source = sys.stdin.read()
         sys.stdout.write(translate(source))
-    except p.ParseBaseException as error:
+    except pp.ParseBaseException as error:
         print(
             f"Синтаксическая ошибка: строка {error.lineno}, "
             f"столбец {error.col}: {error.msg}",
