@@ -1,6 +1,5 @@
 import subprocess
 import sys
-import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -14,77 +13,162 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TranslatorTests(unittest.TestCase):
-    def test_numbers_and_multiline_comment(self):
-        data = tomllib.loads(translate('/* первая\nстрока */ (def _abc 42)'))
-        self.assertEqual(data, {'_abc': 42})
+    def test_octal_numbers(self):
+        result = tomllib.loads(translate("dict(lower = 0o10, upper = 0O17)"))
+        self.assertEqual(result, {"lower": 8, "upper": 15})
 
-    def test_nested_arrays(self):
-        source = '(def rows ({({1, 2}), ({3, ({4})}), ({})}))'
+    def test_strings_and_comments(self):
+        source = """-- однострочный комментарий
+{{!
+многострочный
+комментарий
+}}
+dict(
+    message = 'Привет, "мир"',
+    marker = 'a -- b {{! это часть строки }}'
+) -- комментарий в конце строки
+"""
+        result = tomllib.loads(translate(source))
+        self.assertEqual(result, {
+            "message": 'Привет, "мир"',
+            "marker": "a -- b {{! это часть строки }}",
+        })
+
+    def test_nested_dictionaries(self):
+        source = """
+(define PORT 0o17500)
+(define CONNECTION dict(host = 'localhost', port = [PORT]))
+dict(
+    service = dict(name = 'api', connection = [CONNECTION]),
+    backup = dict(port = 0O1)
+)
+"""
         self.assertEqual(
             tomllib.loads(translate(source)),
-            {'rows': [[1, 2], [3, [4]], []]},
+            {
+                "service": {
+                    "name": "api",
+                    "connection": {"host": "localhost", "port": 8000},
+                },
+                "backup": {"port": 1},
+            },
         )
 
-    def test_postfix_operations(self):
-        source = '(def base 7) (def data ({|base 2 + 5 mod() 8 max()|}))'
-        self.assertEqual(tomllib.loads(translate(source))['data'], [8])
-
-    def test_array_reference_and_standalone_values(self):
-        output = translate('(def a ({1, 2})) |a| 5')
+    def test_constants_are_compile_time_only(self):
+        source = "(define BASE 0o10) (define NEXT [BASE]) dict(first = [BASE], second = [NEXT])"
         self.assertEqual(
-            tomllib.loads(output),
-            {'a': [1, 2], 'result_1': [1, 2], 'result_2': 5},
+            tomllib.loads(translate(source)),
+            {"first": 8, "second": 8},
         )
 
-    def test_invalid_syntax(self):
-        cases = ['(def a 0)', '(def a -1)', '(def a 01)', '(def a1 2)',
-                 '(def A 2)', '(def a ({1 2}))', '/* незакрытый', '|1 2 +']
+    def test_empty_dictionaries(self):
+        self.assertEqual(tomllib.loads(translate("dict()")), {})
+        self.assertEqual(
+            tomllib.loads(translate("dict(empty = dict())")),
+            {"empty": {}},
+        )
+
+    def test_comments_inside_nested_dictionary(self):
+        source = """dict(
+            first = 0o1, -- first value
+            second = dict(
+                {{! nested comment }}
+                value = 0o2
+            )
+        )"""
+        self.assertEqual(
+            tomllib.loads(translate(source)),
+            {"first": 1, "second": {"value": 2}},
+        )
+
+    def test_syntax_errors(self):
+        cases = [
+            "dict(value = 10)",
+            "dict(value = 0o8)",
+            "dict(value = 0o)",
+            "dict(value = 'unterminated)",
+            "dict(bad_name = 'x')",
+            "dict(key2 = 'x')",
+            "(define X 0o1) dict(value = [X]",
+            "dict(value = 'x') {{! incomplete",
+            "dict(value = 'x') dict(other = 'y')",
+        ]
         for source in cases:
             with self.subTest(source=source):
                 with self.assertRaises(ParseBaseException):
                     translate(source)
 
-    def test_invalid_expressions(self):
-        cases = ['|missing 1 +|', '|1 +|', '|1 2|', '|({1}) 1 +|',
-                 '|1 4 2 mod() mod()|', '(def a 1) (def a 2)',
-                 '9223372036854775808']
+    def test_semantic_errors(self):
+        cases = [
+            "dict(value = [UNKNOWN])",
+            "(define X 0o1) (define X 0o2) dict(value = [X])",
+            "dict(value = 0o1, value = 0o2)",
+            "dict(value = 0o10000000000000000000000)",
+        ]
         for source in cases:
             with self.subTest(source=source):
                 with self.assertRaises(ValueError):
                     translate(source)
 
-    def test_examples_through_cli(self):
-        examples = {
-            'server': {'workers': 4, 'max_workers': 8,
-                       'ports': [8080, 8081, 9090]},
-            'greenhouse': {'day': 24, 'checkpoints': [6, 12, 18, 3],
-                           'temperatures': [[18, 22], [20, 25]]},
-            'warehouse': {'rows': 12, 'columns': 8, 'longest_side': 12,
-                          'shelves': [[15, 20], [10, 17]]},
+    def test_three_examples_through_cli(self):
+        expected = {
+            "server": {
+                "host": "0.0.0.0",
+                "port": 5432,
+                "workers": 4,
+                "logging": {"level": "INFO", "file": "/var/log/app.log"},
+                "database": {"host": "127.0.0.1", "port": 5432, "name": "application"},
+            },
+            "greenhouse": {
+                "location": "North greenhouse",
+                "controller": {"address": "192.168.1.20", "sampleinterval": 10},
+                "zones": {
+                    "seedlings": {
+                        "targettemperature": 22,
+                        "wateringinterval": 12,
+                        "mode": "automatic",
+                    },
+                    "tomatoes": {
+                        "targettemperature": 28,
+                        "wateringinterval": 8,
+                        "mode": "manual",
+                    },
+                },
+            },
+            "warehouse": {
+                "warehouse": "Central warehouse",
+                "capacity": 80,
+                "aisles": 12,
+                "address": {"city": "Moscow", "street": "Industrialnaya"},
+                "inventory": {
+                    "electronics": {"aisle": 3, "section": "A"},
+                    "furniture": {"aisle": 7, "section": "C"},
+                },
+            },
         }
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / 'config.toml'
-            for name, result in examples.items():
-                with self.subTest(name=name):
-                    source = ROOT / 'examples' / f'{name}.conf'
-                    completed = self.run_cli(source, output)
-                    self.assertEqual(completed.returncode, 0, completed.stderr)
-                    self.assertEqual(tomllib.loads(output.read_text()), result)
+        for name, result in expected.items():
+            with self.subTest(name=name):
+                source = (ROOT / "examples" / f"{name}.conf").read_text(encoding="utf-8")
+                completed = self.run_cli(source)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(tomllib.loads(completed.stdout), result)
 
-    def test_cli_reports_error_without_overwriting_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / 'broken.conf'
-            output = Path(directory) / 'out.toml'
-            source.write_text('(def a 0)', encoding='utf-8')
-            output.write_text('a = 3\n', encoding='utf-8')
-            result = self.run_cli(source, output)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('строка 1', result.stderr)
-            self.assertEqual(output.read_text(), 'a = 3\n')
+    def test_cli_reports_syntax_error_to_stderr(self):
+        completed = self.run_cli("dict(value = 0o8)")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("Синтаксическая ошибка", completed.stderr)
+        self.assertIn("строка", completed.stderr)
 
-    def run_cli(self, source, output):
+    def run_cli(self, source):
         return subprocess.run(
-            [sys.executable, '-X', 'utf8', str(ROOT / 'src' / 'main.py'),
-             '-i', str(source), '-o', str(output)],
-            capture_output=True, encoding='utf-8', check=False,
+            [sys.executable, "-X", "utf8", str(ROOT / "src" / "main.py")],
+            input=source,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
